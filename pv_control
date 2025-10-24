@@ -1,0 +1,620 @@
+import numpy as np
+from typing import Any
+import os, csv
+import py_dss_interface
+import gymnasium as gym
+from gymnasium import spaces
+class PVControlEnv(gym.Env):
+    def __init__(self, dss_file, pv_names, bus_names, s_rated_list, p_rated_list,
+                 num_days=365,
+                 cities=("baghdad", "basra", "mosul", "diwanya", "rutba"),
+                 load_types=("4p", "5p", "6p", "7p", "8p"),
+                 mix_prob=0.25,
+                 data_root=r"D:\F\train_simple_LV",
+                 seed=None):
+        super().__init__()
+        self.dss_file = dss_file  # <--  حتى اجيب النظام هذا السطر ضروري!
+        self.dss = py_dss_interface.DSS()
+        self.dss.text(f"compile [{dss_file}]")
+        self.pv_names = pv_names  # قائمة أسماء PV: ["PV_L2", ...]
+        self.bus_names = [b.lower() for b in bus_names]  # مهم: DSS يعيد الأسماء lowercase هنا نسمي الانظمة بحرف صغير
+        bus_list = [b.lower() for b in self.dss.circuit.buses_names]
+        self.bus_index_map = {name: i for i, name in enumerate(bus_list)}  # قائمة أسماء الباصات: ["L_Sec1", ...]
+        self.s_rated_list = s_rated_list  # قائمة السعات [33.33, 33.33, ...]
+        self.p_rated_list = p_rated_list
+        #جرب هذا
+
+        # --- فهرسة الأحمال حسب اسم الباص الأساسي: bus -> [load_names] ---
+        self._loads_by_bus = {}  # dict[str, list[str]]
+
+        i = self.dss.loads.first()
+        while i > 0:
+            load_name = str(self.dss.loads.name)
+
+            # فعّل عنصر الحمل واقرأ أسماء الباصات المتصلة به
+            self.dss.circuit.set_active_element(f"Load.{load_name}")
+            bus_names = list(self.dss.cktelement.bus_names)  # غالباً عنصر حمل له طرف واحد
+
+            base_bus = bus_names[0].lower().split('.')[0] if bus_names else ""
+            if base_bus:
+                self._loads_by_bus.setdefault(base_bus, []).append(load_name)
+
+            i = self.dss.loads.next()
+        # --- انتهى الفهرس ---
+
+        # --- انتهى الفهرس ---
+
+        assert len(self.s_rated_list) == len(self.pv_names), "s_rated_list length must equal number of PVs"  # CHANGED
+        assert len(self.p_rated_list) == len(self.pv_names), "p_rated_list length must equal number of PVs"  # CHANGED
+
+        qmax = np.asarray(self.s_rated_list, dtype=np.float32)
+        assert qmax.size == len(self.pv_names), "s_rated_list length must equal number of PVs"
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(len(self.pv_names),), dtype=np.float32)
+
+
+        self.n_pv = len(self.pv_names)
+        self.n_buses = len(self.bus_names)
+        self._last_q_applied = np.zeros(self.n_pv, dtype=np.float32)
+
+
+        self.load_kw_high = 1e5  # 100 MW كحد علوي واسع
+        # حدود الملاحظة الجديدة:
+        obs_low = np.concatenate([
+            np.zeros(self.n_buses, dtype=np.float32),  # Vpu
+            np.zeros(self.n_pv, dtype=np.float32),  # q_limit_kvar
+            np.zeros(self.n_pv, dtype=np.float32),  # pv_p_kw   [NEW]
+            np.zeros(self.n_buses, dtype=np.float32),  # bus_load_kw [NEW]
+            np.array([0.0], dtype=np.float32)  # losses_kw
+        ]).astype(np.float32)
+        # أعلى حد منطقي للفولت 2 pu، ولـ q_limit_kvar نستخدم سعات S (تقريبًا أقصى kvar عند P=0)
+        obs_high = np.concatenate([
+            np.full(self.n_buses, 2.0, dtype=np.float32),  # Vpu max
+            np.asarray(self.s_rated_list, dtype=np.float32),  # q_limit_kvar <= S
+            np.asarray(self.p_rated_list, dtype=np.float32),  # pv_p_kw <= P_rated [NEW]
+            np.full(self.n_buses, self.load_kw_high, dtype=np.float32),  # bus_load_kw [NEW]
+            np.array([1e9], dtype=np.float32)  # losses_kw
+        ]).astype(np.float32)
+
+        self.observation_space = spaces.Box(low=obs_low, high=obs_high, dtype=np.float32)
+        self.current_step = 0
+        self.total_steps = 1440  # عدد الخطوات في اليوم (دقيقة بدقيقة)
+
+        # <<< أضف هنا مجمّعات اليوم >>>
+        self._day_reward_sum = 0.0
+        self._day_losses_sum = 0.0
+        self._day_vpen_sum = 0.0
+        self._day_viol_count = 0  # عدد دقائق الانتهاك خلال اليوم
+        self._day_base_sum = 0.0  # مجموع baseline عبر دقائق اليوم
+        self._day_n = 0
+        # إعدادات العشوائية/الخلط
+        self.num_days = int(num_days)
+        self.cities = list(cities)
+        self.load_types = list(load_types)
+        self.mix_prob = float(mix_prob)
+        self.data_root = str(data_root)
+        self.rng = np.random.default_rng(seed)  # لو أردت ثبات النتائج مرّر seed من env_config
+        # ترتيب أيام بدون تكرار (epoch) لليوم الموحّد بين الحمل والإشعاع
+        self._day_order = np.arange(1, self.num_days + 1, dtype=int)
+        self.rng.shuffle(self._day_order)  # <<< مهم لو تريد أول إيبوك عشوائي
+        self._day_idx = 0  # <<< مهم لعدّاد اليوم داخل الإيبو
+        # حقول الحلقة للتسجيل (عرّفها هنا لتسكت التحذير)
+        # مولد عشوائي + حقول الحلقة (للتسجيل فقط)
+        self.episode_day = None
+        self.episode_city = ""
+        self.episode_load_type = ""
+        self.episode_irr_day = None
+        self.episode_load_day = None
+
+    def _next_day(self):
+        if self._day_idx >= self.num_days:
+            self.rng.shuffle(self._day_order)  # بداية epoch جديدة بترتيب مخلوط
+            self._day_idx = 0
+        d = int(self._day_order[self._day_idx])
+        self._day_idx += 1
+        return d
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)  # CHANGED: استدعاء الأب
+
+        # السطر الأول: إعادة العداد الزمني
+        self.current_step = 0
+        # صفر مجمّعات اليوم ببداية كل حلقة/يوم
+        self._day_reward_sum = 0.0
+        self._day_losses_sum = 0.0
+        self._day_vpen_sum = 0.0
+        self._day_viol_count = 0
+        self._day_base_sum = 0.0
+        self._day_n = 0
+                           # اختيار يوم/مدينة/نوع حمل
+        #d = int(self.rng.integers(1, self.num_days + 1))  # يوم الإشعاع
+        # اختيار يوم واحد موحّد للحمل والإشعاع (بدون تكرار داخل epoch)
+        d = self._next_day()
+        irr_day = d
+        load_day = d
+
+        # لو أردت مستقبلاً تفعيل الفصل أحياناً:
+        # if self.rng.random() < self.mix_prob:
+        #     load_day = self._next_day()  # يوم حمل مختلف
+        # else:
+        #     load_day = d
+
+        city = self.rng.choice(self.cities)
+        lt = self.rng.choice(self.load_types)
+
+        # يوم الحمل: إمّا نفس اليوم أو مختلف (حسب mix_prob)سابقا كنت استعمل هذا لاختيار يوم الحمل والاشعاع
+        #load_day = d if self.rng.random() >= self.mix_prob else int(self.rng.integers(1, self.num_days + 1))
+        #irr_day = d
+
+        current_irr_file = os.path.join(self.data_root, f"irr_{city}_day{irr_day:03d}.csv")
+        current_load_file = os.path.join(self.data_root, f"load_{lt}_day{load_day:03d}.csv")
+        # 3) (اختياري) تأكيد وجود الملفات — هنا بالضبط
+        assert os.path.exists(current_irr_file), f"Missing irr file: {current_irr_file}"
+        assert os.path.exists(current_load_file), f"Missing load file: {current_load_file}"
+
+        self.dss.text("ClearAll")
+        self.dss.text(f'Compile [{self.dss_file}]')
+        self.dss.text(
+            f'Edit LoadShape.myload_L1_sec npts=1440 minterval=1 mult=(file="{current_load_file}") action=normalize')
+        self.dss.text(
+            f'Edit LoadShape.IrradRaw_L1_sec npts=1440 minterval=1 mult=(file="{current_irr_file}") action=normalize')
+        self.dss.text("Set ControlMode=OFF")
+        for pv in self.pv_names:
+            self.dss.text(f"Edit PVSystem.{pv.lower()} varfollowinverter=False kvar=0")  # تصفير اولي للتدريب
+            # 5) اضبط الزمن عند الدقيقة 0 وحل baseline@0 بوضع daily (ليس Snapshot)
+        self.dss.text("Set Mode=Daily")  # CHANGED
+        self.dss.text("Set Stepsize=0s")  # CHANGED
+        self.dss.text("Set Hour=0")  # CHANGED
+        self.dss.text("Set Number=1")  # CHANGED
+        self.dss.text("Set Sec=0")  # CHANGED
+        self.dss.text("Solve")  # baseline@0 حقيقي يقرأ صف 0 من الملفات
+
+        # (6) ←← هنا ضَع الأسطر التي سألت عنها (تخزين خيارات اليوم)
+        self.episode_day = d
+        self.episode_city = city
+        self.episode_load_type = lt
+        self.episode_irr_day = irr_day
+        self.episode_load_day = load_day
+
+        obs = self._get_obs().astype(np.float32, copy=False)
+        self._last_q_applied[:] = 0.0
+        # السطر تحت ممكن حذفه وجوده فقط لغرض طباعة الملاحظة
+        self._dbg_print_agent_obs("reset", obs, q_last=self._last_q_applied)
+
+        info = {
+            "city": self.episode_city,
+            "load_type": self.episode_load_type,
+            "irr_day": self.episode_irr_day,
+            "load_day": self.episode_load_day,
+        }
+        #print(f"[RESET] day={self.episode_day} | city={self.episode_city} | " #بعدين احذفه بس نتاكد من اختيار اليوم وملف الحمل
+              #f"load_type={self.episode_load_type} | irr_day={self.episode_irr_day} | load_day={self.episode_load_day}")
+
+        return obs, info
+
+    def _get_obs(self):
+        worst_per_bus = np.empty(self.n_buses, dtype=np.float32)
+        all_vpu = np.asarray(self.dss.circuit.buses_vmag_pu, dtype=np.float32)
+
+        for i, b in enumerate(self.bus_names):
+            self.dss.circuit.set_active_bus(b)
+
+            # الأفضل: vmag_angle_pu => [Vpu, deg, Vpu, deg, ...]
+            vapu = getattr(self.dss.bus, "vmag_angle_pu", None)
+            mags = None
+            if vapu is not None:
+                arr = np.asarray(vapu, dtype=np.float32)
+                if arr.size >= 2:
+                    mags = arr[0::2]
+
+            # بديل: pu_voltages => [Re_pu, Im_pu, ...]
+            if mags is None:
+                pu_raw = getattr(self.dss.bus, "pu_voltages", None)
+                if pu_raw is not None:
+                    arr = np.asarray(pu_raw, dtype=np.float32)
+                    if arr.size >= 2:
+                        mags = np.sqrt(arr[0::2] ** 2 + arr[1::2] ** 2)
+
+            if mags is not None and mags.size:
+                worst_per_bus[i] = float(mags[np.argmax(np.abs(mags - 1.0))])
+            else:
+                # fallback: قيمة الباص من circuit.buses_vmag_pu
+                idx_all = self.bus_index_map.get(b, None)
+                if idx_all is not None and 0 <= idx_all < all_vpu.size:
+                    worst_per_bus[i] = float(all_vpu[idx_all])
+                else:
+                    worst_per_bus[i] = 1.0  # محايدة
+            # --- q_limit_kvar لكل PV (بدون تطبيع) ---
+        q_limit_kvar = np.zeros((self.n_pv,), dtype=np.float32)
+        # 3) القدرة الحقيقية الخارجة لكل PV [NEW]
+        pv_p_kw = np.zeros((self.n_pv,), dtype=np.float32)
+        for i, pv in enumerate(self.pv_names):
+            self.dss.pvsystems.name = pv
+            p_abs = abs(float(self.dss.pvsystems.kw_output))  # kW
+            s = float(self.s_rated_list[i])  # kVA
+            q_lim = float(np.sqrt(max(0.0, s * s - p_abs * p_abs)))  # kvar
+            q_limit_kvar[i] = q_lim
+            pv_p_kw[i] = p_abs  # [NEW]
+
+        losses_kw = np.float32(self.dss.circuit.losses[0] / 1000.0)
+
+
+        # --- مجموع قدرة الأحمال (kW) على كل باص مُراقَب ---
+        bus_load_kw = np.zeros(self.n_buses, dtype=np.float32)
+        for i, b in enumerate(self.bus_names):
+            total_kw = 0.0
+            for lname in self._loads_by_bus.get(b, ()):
+                self.dss.circuit.set_active_element(f"Load.{lname}")
+                p_arr = np.asarray(self.dss.cktelement.powers, dtype=np.float32)  # [P1,Q1,P2,Q2,...] بالكيلوواط/كفار
+                nph = int(getattr(self.dss.cktelement, "num_phases", 1))
+                # نجمع P عبر فازات الطرف الأوّل
+                p_first_term = p_arr[0:2 * nph:2] if p_arr.size >= 2 * nph else p_arr[0::2]
+                total_kw += float(np.sum(p_first_term))
+            bus_load_kw[i] = max(0.0, total_kw)
+
+
+        # 6) بناء الملاحظة بالترتيب الجديد (بدون off)
+        obs = np.concatenate([
+            worst_per_bus.astype(np.float32),  # n_buses
+            q_limit_kvar.astype(np.float32),  # n_pv
+            pv_p_kw.astype(np.float32),  # n_pv [NEW]
+            bus_load_kw.astype(np.float32),  # n_buses [NEW]
+            np.array([losses_kw], dtype=np.float32)  # 1
+        ], axis=0)
+
+        # تنظيف وضبط الحدود/النوع
+        np.nan_to_num(obs, copy=False)
+        np.clip(obs, self.observation_space.low, self.observation_space.high, out=obs)
+
+        # تحقّق وقائي (اختياري)
+        expected_len = (self.n_buses + self.n_pv + self.n_pv + self.n_buses + 1)
+        assert obs.shape[0] == expected_len, f"obs len={obs.shape[0]} != {expected_len}"
+
+        return obs.astype(np.float32, copy=False)
+
+    def _dbg_bus_voltages(self, obs: np.ndarray) -> None:
+        """طباعة تشخيصية: فولتية كل فاز (pu) لكل باص مراقب + min/max عام.
+           تُطبع فقط لأول خطوتين أو عند وجود خرق عالمي 0.95..1.05.
+        """
+        try:
+            minute = int(self.dss.solution.dbl_hour * 60) % 1440
+        except Exception:
+            minute = -1
+
+        # min/max على كامل الشبكة من OpenDSS مباشرةً
+        all_vpu = np.asarray(self.dss.circuit.buses_vmag_pu, dtype=np.float32)
+        gmin = float(all_vpu.min()) if all_vpu.size else float('nan')
+        gmax = float(all_vpu.max()) if all_vpu.size else float('nan')
+
+        # اطبع فقط في أول خطوتين أو عند خرق عالمي للمدى
+        if not (self.current_step < 2 or gmin < 0.95 or gmax > 1.05):
+            return
+
+        #print(f"[VDBG] step={self.current_step} minute={minute} | global_min/max={gmin:.4f}/{gmax:.4f}")
+
+        obs_volts = np.asarray(obs[:self.n_buses], dtype=np.float32)
+
+        for i, b in enumerate(self.bus_names):
+            try:
+                self.dss.circuit.set_active_bus(b)
+            except Exception:
+                print(f"  - {b}: (activate failed) | obs={obs_volts[i] if i < obs_volts.size else float('nan'):.4f}")
+                continue
+
+            pu_mag = None
+
+            # 1) الأفضل: vmag_angle_pu => [Vpu, deg, Vpu, deg, ...]
+            try:
+                vapu = getattr(self.dss.bus, "vmag_angle_pu", None)
+                if vapu is not None:
+                    arr = np.asarray(vapu, dtype=np.float32)
+                    if arr.size >= 2:
+                        pu_mag = arr[0::2]
+            except Exception:
+                pu_mag = None
+
+            # 2) بديل: pu_voltages => [Re_pu, Im_pu, ...]
+            if pu_mag is None:
+                try:
+                    pu_raw = getattr(self.dss.bus, "pu_voltages", None)
+                    if pu_raw is not None:
+                        arr = np.asarray(pu_raw, dtype=np.float32)
+                        if arr.size >= 2:
+                            pu_mag = np.sqrt(arr[0::2] ** 2 + arr[1::2] ** 2)
+                except Exception:
+                    pu_mag = None
+
+            # 3) fallback أخير: قيمة الباص من circuit.buses_vmag_pu (قيمة واحدة)
+            if pu_mag is None or pu_mag.size == 0:
+                # خُذ قيمة الباص الجاهزة من الـcircuit إن وجدت، وإلا 1.0
+                idx_all = self.bus_index_map.get(b, None)
+                if idx_all is not None and 0 <= idx_all < all_vpu.size:
+                    pu_mag = np.array([float(all_vpu[idx_all])], dtype=np.float32)
+                else:
+                    pu_mag = np.array([1.0], dtype=np.float32)
+
+            worst_val = float(pu_mag[np.argmax(np.abs(pu_mag - 1.0))])
+            v_list = ", ".join(f"{x:.4f}" for x in pu_mag.tolist())
+            obs_val = float(obs_volts[i]) if i < obs_volts.size else float('nan')
+            print(f"  - {b}: phases=[{v_list}] | worst={worst_val:.4f} | obs={obs_val:.4f}")
+        # بعد التاكد ممكن حذف هذه الدالة بالكامل
+    def _fmt_arr(self, arr, dec=4) -> str:
+        return "[" + ", ".join(f"{float(x):.{dec}f}" for x in np.ravel(arr)) + "]"
+        # بعد التاكد ممكن حذف هذه الدالة بالكامل
+    def _dbg_print_agent_obs(self, tag: str, obs: np.ndarray, q_last: np.ndarray | None = None) -> None:
+        """يطبع الملاحظة بشكل مُجزّأ كما تصل للوكيل."""
+        # تفكيك الملاحظة حسب البُنية الحالية:
+        # [ V(n_buses), q_limit(n_pv), pv_p_kw(n_pv), bus_load_kw(n_buses), losses(1) ]
+        nb, npv = self.n_buses, self.n_pv
+
+        v = np.asarray(obs[0:nb], dtype=np.float32)
+        q_lim = np.asarray(obs[nb:nb + npv], dtype=np.float32)
+        pv_p = np.asarray(obs[nb + npv:nb + 2 * npv], dtype=np.float32)
+        loads = np.asarray(obs[nb + 2 * npv:nb + 2 * npv + nb], dtype=np.float32)
+        losses = float(obs[-1])
+
+        v_s = self._fmt_arr(v, dec=4)
+        ql_s = self._fmt_arr(q_lim, dec=2)
+        pvp_s = self._fmt_arr(pv_p, dec=1)
+        ld_s = self._fmt_arr(loads, dec=1)
+
+        if q_last is not None:
+            q_last = np.asarray(q_last, dtype=np.float32)
+            qlast_s = self._fmt_arr(q_last, dec=2)
+        else:
+            qlast_s = "-"
+
+        # وقت المحاكي للتتبع (اختياري)
+        try:
+            minute = int(self.dss.solution.dbl_hour * 60) % 1440
+        except Exception:
+            minute = -1
+
+        print(
+            f"[OBS][{tag}] min={minute} | "
+            f"Vpu={v_s} | q_lim_kvar={ql_s} | PV_P_kW={pvp_s} | Load_kW={ld_s} | "
+            f"loss_kW={losses:.3f} | Q_last={qlast_s}",
+            flush=True
+        )
+
+    def step(self, action):
+        # 0) تحضير
+        action = np.asarray(action, dtype=np.float32)
+        assert action.shape == (len(self.pv_names),)
+
+        t = int(self.current_step)  # الدقيقة الحالية 0..1439
+        H = t // 60
+        S = (t % 60) * 60
+        t_next = t + 1
+        terminated = False
+        truncated = (t_next >= self.total_steps)
+
+        # أوزان المكافأة
+        alpha_v = 10000.0  # وزن عقوبة خرق الجهد
+        beta_l = 100.0  # وزن تقليل الخسائر
+
+        # 1) مزامنة المحاكي على الدقيقة t مع إعادة Q السابقة كما نَفَّذناها فعليًا
+        self.dss.text("Set Mode=Daily")
+        self.dss.text(f"Set Hour={H}")
+        self.dss.text(f"Set Sec={S}")
+        self.dss.text("Set Stepsize=0s")
+        self.dss.text("Set Number=1")
+
+        for i, pv in enumerate(self.pv_names):
+            # مهم: VarFollowInverter=False كي لا يغيّر DSS قيمة Q المكتوبة
+            self.dss.text(f"Edit PVSystem.{pv.lower()} VarFollowInverter=False kvar={float(self._last_q_applied[i])}")
+        self.dss.text("Solve")
+
+        # 2) اجلب الحالة مع Q السابقة (للتشخيص فقط)
+        obs_t = self._get_obs().astype(np.float32)
+        volts_t = obs_t[:self.n_buses].astype(np.float32)
+        dev_low_b = np.clip(0.95 - volts_t, 0.0, None)
+        dev_high_b = np.clip(volts_t - 1.05, 0.0, None)
+        viol_before = float(np.sum(dev_low_b + dev_high_b))
+
+        # 3) استخرج حدود Q الحالية عند t (تعتمد على P@t)
+        q_limit_t = []
+        for i, pv in enumerate(self.pv_names):
+            self.dss.pvsystems.name = pv
+            p_abs = abs(float(self.dss.pvsystems.kw_output))  # P@t
+            s = float(self.s_rated_list[i])
+            q_limit_t.append(float(np.sqrt(max(0.0, s * s - p_abs * p_abs))))
+
+        # 4) baseline (noQ) عند t: صفّر Q مؤقتًا لقياس الخسائر/الخرق بدون فعل
+        for pv in self.pv_names:
+            self.dss.text(f"Edit PVSystem.{pv.lower()} kvar=0")
+        self.dss.text("Solve")
+
+        obs_noQ = self._get_obs().astype(np.float32)
+        volts_noQ = obs_noQ[:self.n_buses].astype(np.float32)
+        loss_noQ = float(obs_noQ[-1])
+        dev_low_nq = np.clip(0.95 - volts_noQ, 0.0, None)
+        dev_high_nq = np.clip(volts_noQ - 1.05, 0.0, None)
+        viol_noQ = float(np.sum(dev_low_nq + dev_high_nq))
+
+        # 5) أعد Q السابقة كما هي، ثم طبّق فعل الوكيل مقصوصًا على حدود t
+        for i, pv in enumerate(self.pv_names):
+            self.dss.text(f"Edit PVSystem.{pv.lower()} kvar={float(self._last_q_applied[i])}")
+        self.dss.text("Solve")
+
+        alpha_vec = np.asarray(action, dtype=np.float32)  # α_i ∈ [-1, 1]
+        q_applied_list = []
+        for i, pv in enumerate(self.pv_names):
+            q_cmd = float(np.clip(alpha_vec[i], -1.0, 1.0) * q_limit_t[i])  # قصّ على حدود t
+            q_applied_list.append(q_cmd)
+            self.dss.text(f"Edit PVSystem.{pv.lower()} kvar={q_cmd}")
+        self.dss.text("Solve")
+
+        # 6) الحالة بعد الفعل (نفس الدقيقة) + المكافأة
+        obs_after = self._get_obs().astype(np.float32)
+        volts_after = obs_after[:self.n_buses].astype(np.float32)
+        losses_kw = float(obs_after[-1])
+
+        dev_low_a = np.clip(0.95 - volts_after, 0.0, None)
+        dev_high_a = np.clip(volts_after - 1.05, 0.0, None)
+        viol_after = float(np.sum(dev_low_a + dev_high_a))
+
+        d_loss = float(loss_noQ - losses_kw)  # موجب ⇒ خسائر تقلّ مقارنةً بـ noQ
+        # ملاحظة: يمكن إضافة وزن |Q| إن رغبت لاحقًا (q_norm)، حالياً نركّز على الخسائر والجهد
+        reward = beta_l * d_loss - alpha_v * viol_after
+
+        # 7) تحديث مجمّعات اليوم
+        self._day_reward_sum += reward
+        self._day_losses_sum += float(losses_kw)  # بعد الفعل
+        self._day_base_sum += float(loss_noQ)  # baseline noQ
+        self._day_vpen_sum += float(viol_after)
+        self._day_n += 1
+        if viol_after > 0.0:
+            self._day_viol_count += 1
+
+        # 8) حفظ Q المنفّذة فعليًا لاستخدامها كبداية للدقيقة القادمة
+        self._last_q_applied = np.asarray(q_applied_list, dtype=np.float32)
+
+        # 9) info للتشخيص
+        info: dict[str, Any] = {
+            "losses_kw": float(losses_kw),
+            "losses_noQ_kw": float(loss_noQ),
+            "voltage_penalty": float(viol_after),
+            "voltage_penalty_noQ": float(viol_noQ),
+            "q_actions": q_applied_list,  # ما طُبِّق الآن
+            "q_limits": q_limit_t,  # حدود t
+            "viol_before": float(viol_before),
+            "city": getattr(self, "episode_city", ""),
+            "load_type": getattr(self, "episode_load_type", ""),
+            "irr_day": getattr(self, "episode_irr_day", self.episode_day),
+            "load_day": getattr(self, "episode_load_day", self.episode_day),
+        }
+
+
+
+        # 11) طباعة تشخيصية خفيفة
+        q_pairs = ", ".join(f"{pv}={q:.2f}" for pv, q in zip(self.pv_names, q_applied_list))
+        print(
+            f"[RDBG] t={t} | viol_noQ={viol_noQ:.4f} -> viol_after={viol_after:.4f} | "
+            f"loss_noQ={loss_noQ:.3f} kW, loss_after={losses_kw:.3f} kW (Δ={d_loss:.3f}) | "
+            f"q_applied=[{q_pairs}] | R={reward:.3f}",
+            flush=True
+        )
+        # ==================== 9) الانتقال للدقيقة التالية ====================
+        # زِد المؤشر الزمني:
+        self.current_step += 1
+
+        if not truncated:
+            # ===== انتقال مضبوط إلى t+1 مع قص القيم السابقة على حدود t+1 =====
+            t_next = int(self.current_step)
+            H_next = t_next // 60
+            S_next = (t_next % 60) * 60
+
+            # 1) سنحاول الإبقاء على نفس Q المرغوبة من t
+            #    هذه تمثل "ما نود الحفاظ عليه" في الدقيقة القادمة
+            #q_desired_next = np.asarray(self._last_q_applied, dtype=np.float32)
+
+            # 2) مزامنة الساعة للدقيقة t+1
+            self.dss.text("Set Mode=Daily")
+            self.dss.text(f"Set Hour={H_next}")
+            self.dss.text(f"Set Sec={S_next}")
+            self.dss.text("Set Stepsize=0s")
+            self.dss.text("Set Number=1")
+
+            # 3) حلّ أولي عند t+1 بقيم q_desired_next (أي قيم Q السابقة) لقراءة P الجديدة
+            #for pv, q in zip(self.pv_names, q_desired_next):
+                #self.dss.text(f"Edit PVSystem.{pv.lower()} kvar={float(q)}")
+            for pv in self.pv_names:
+                self.dss.text(f"Edit PVSystem.{pv.lower()} kvar=0")
+            self.dss.text("Solve")
+
+            # 4) احسب حدود Q الجديدة عند t+1 بناءً على P(t+1)
+            q_limit_next = []
+            for i, pv in enumerate(self.pv_names):
+                self.dss.pvsystems.name = pv
+                p_abs_next = abs(float(self.dss.pvsystems.kw_output))
+                s = float(self.s_rated_list[i])
+                q_limit_next.append(float(np.sqrt(max(0.0, s * s - p_abs_next * p_abs_next))))
+
+            # (5) قصّ Q المرغوب (Q_last) على حدود t+1 ثم طبّق وأعد الحل
+            q_desired_vec = np.asarray(self._last_q_applied, dtype=np.float32)  # <— أضف هذا
+            q_applied_next, q_clipping_occurred = [], False
+            for q_old, q_max in zip(q_desired_vec, q_limit_next):  # <— استخدم q_desired_vec
+                q_clip = float(np.clip(q_old, -q_max, +q_max))
+                if abs(q_clip - q_old) > 1e-6:
+                    q_clipping_occurred = True
+                q_applied_next.append(q_clip)
+
+            # 6) طبّق قيم Q بعد القص (إن لزم)، ثم حلّ
+            for pv, q in zip(self.pv_names, q_applied_next):
+                self.dss.text(f"Edit PVSystem.{pv.lower()} kvar={q}")
+            self.dss.text("Solve")
+
+            # 7) حدّث آخر Q منفّذة فعلياً وخذ الملاحظة التالية
+            self._last_q_applied = np.asarray(q_applied_next, dtype=np.float32)
+            obs_next = self._get_obs().astype(np.float32)
+            self._dbg_print_agent_obs(f"step t={t}->t+1", obs_next, q_last=self._last_q_applied)
+
+            # 8) معلومات إضافية في info
+            info["q_limits_at_next"] = q_limit_next
+            info["q_applied_at_next"] = q_applied_next
+            info["q_clipping_occurred"] = q_clipping_occurred
+
+            if q_clipping_occurred:
+                msg = "  └─> [CLIP] Q adjusted at t={}: ".format(t_next)
+                parts = []
+                #                     vvvvvvvvvvv  استخدم المتجه، ليس متغير الحلقة
+                for pv, q_old, q_new, lim in zip(self.pv_names, q_desired_vec, q_applied_next, q_limit_next):
+                    if abs(q_new - q_old) > 0.1:
+                        parts.append(f"{pv}: {q_old:.1f}→{q_new:.1f} (lim={lim:.1f})")
+                if parts:
+                    print(msg + " ".join(parts), flush=True)
+
+        else:
+            # نهاية الحلقة: استخدم آخر حالة بعد الفعل عند t
+            obs_next = obs_after.copy().astype(np.float32)
+            # أبقِ آخر Q منفّذة كما هي عند t (وليست قبل القص!)
+            self._last_q_applied = np.asarray(q_applied_list, dtype=np.float32)
+            # هذا السطر ممكن حذفه هو فقط لطباعة الملاحظة
+
+            self._dbg_print_agent_obs(f"step t={t} (final)", obs_next, q_last=self._last_q_applied)
+ 
+        # 12) تسجيل نهاية اليوم عند آخر خطوة
+        log_path = r"D:/PythonProject/Reward_Function/rewards_log.csv"
+        if truncated:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            header = [
+                "day", "city", "load_type", "irr_day", "load_day",
+                "sum_reward_day", "viol_minutes_day",
+                "sum_baseline_losses_kW_day", "sum_after_losses_kW_day",
+                "avg_violation_day", "avg_violation_if_any_day",
+                "sum_loss_diff_kW_day", "avg_loss_diff_kW_day"
+            ]
+            n = max(1, self._day_n)
+            sum_r = float(self._day_reward_sum)
+            sum_l = float(self._day_losses_sum)  # after
+            sum_b = float(self._day_base_sum)  # noQ
+            sum_v = float(self._day_vpen_sum)
+            viol = int(self._day_viol_count)
+            avg_v_all = sum_v / n
+            avg_v_if_any = (sum_v / viol) if viol > 0 else 0.0
+            sum_diff = sum_b - sum_l
+            avg_diff = sum_diff / n
+
+            write_header = not os.path.exists(log_path)
+            with open(log_path, "a", newline="") as f:
+                writer = csv.writer(f)
+                if write_header:
+                    writer.writerow(header)
+                writer.writerow([
+                    self.episode_day,
+                    getattr(self, "episode_city", ""),
+                    getattr(self, "episode_load_type", ""),
+                    getattr(self, "episode_irr_day", self.episode_day),
+                    getattr(self, "episode_load_day", self.episode_day),
+                    sum_r,
+                    viol,
+                    sum_b,  # baseline (noQ)
+                    sum_l,  # after action
+                    avg_v_all,
+                    avg_v_if_any,
+                    sum_diff,
+                    avg_diff,
+                ])
+
+
+        return obs_next, float(reward), bool(terminated), bool(truncated), info
